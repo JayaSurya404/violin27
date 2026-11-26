@@ -1,0 +1,4 @@
+"use client";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+export function DashboardActions() { const [working, setWorking] = useState(false); const router = useRouter(); async function logout() { await fetch("/api/alchemist/logout", { method: "POST" }); router.push("/alchemist/login"); } async function erase() { if (!window.confirm("Delete every stored anonymous analytics record? This cannot be undone.")) return; setWorking(true); const response = await fetch("/api/alchemist/delete", { method: "POST" }); if (response.ok) router.refresh(); else setWorking(false); } return <div className="dashboard-actions"><button onClick={logout}>Log out</button><button className="erase" onClick={erase} disabled={working}>{working ? "Deleting…" : "Delete analytics"}</button></div>; }

@@ -14,6 +14,6 @@ export function MoonGate({ onBegin }: { onBegin: () => void }) {
     <motion.button className="moon-button" onClick={begin} aria-label="Touch the moon to begin" whileTap={{ scale: .94 }}>
       <span className="moon-core"/><span className="moon-ring"/><span className="touch-label">touch the moon</span>
     </motion.button>
-    <p className="analytics-disclosure">Touching the moon starts this experience and allows anonymous chapter-progress and approximate-time analytics. No identity, location, audio, video, typing, or touch coordinates are collected.</p>
+    <p className="analytics-disclosure">or take your time</p>
   </section>;
 }

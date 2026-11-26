@@ -26,7 +26,7 @@ All personal copy and visual options live in `src/config/site.ts`. Update that o
 
 ## Optional private analytics
 
-Analytics are disabled until a visitor explicitly chooses **Allow anonymous analytics**. Declining changes nothing about the experience. The app never collects names, IP addresses, location, camera/microphone data, screen recordings, keystrokes, exact touch coordinates, or browser fingerprints.
+The public story currently does not send analytics events. The optional database/dashboard infrastructure remains available for a future explicit-consent flow; it must not be enabled covertly. It never collects names, IP addresses, location, camera/microphone data, screen recordings, keystrokes, exact touch coordinates, or browser fingerprints.
 
 The database schema is in [`db/schema.sql`](db/schema.sql). Create a Neon Postgres database, run that schema in Neon’s SQL editor, then add these Vercel environment variables:
 

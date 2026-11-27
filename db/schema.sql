@@ -14,13 +14,21 @@ CREATE TABLE IF NOT EXISTS aurora_sessions (
 CREATE INDEX IF NOT EXISTS aurora_sessions_started_at_idx ON aurora_sessions (started_at DESC);
 CREATE INDEX IF NOT EXISTS aurora_sessions_visitor_idx ON aurora_sessions (visitor_id);
 
+-- Safe additive migration for existing installations.
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS screen_category TEXT NOT NULL DEFAULT 'standard';
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS foreground_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS background_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'Unknown';
+
 CREATE TABLE IF NOT EXISTS aurora_events (
   id BIGSERIAL PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES aurora_sessions(id) ON DELETE CASCADE,
   event_key TEXT NOT NULL UNIQUE,
-  event_name TEXT NOT NULL CHECK (event_name IN ('chapter_enter', 'chapter_duration', 'navigate_next', 'navigate_previous', 'interaction', 'heartbeat', 'session_end')),
+  event_name TEXT NOT NULL CHECK (event_name IN ('chapter_enter', 'chapter_visible', 'chapter_exit', 'chapter_duration', 'navigate_next', 'navigate_previous', 'interaction', 'heartbeat', 'session_end')),
   chapter_id TEXT,
   duration_seconds INTEGER CHECK (duration_seconds IS NULL OR duration_seconds >= 0),
+  background_seconds INTEGER CHECK (background_seconds IS NULL OR background_seconds >= 0),
   interaction_name TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

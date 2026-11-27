@@ -1,80 +1,41 @@
 import "server-only";
 import { neon } from "@neondatabase/serverless";
-import { CHAPTER_IDS, EVENT_NAMES, type AnalyticsEventName, type ChapterId } from "@/types/analytics";
+import { CHAPTER_IDS, EVENT_NAMES, INTERACTION_NAMES, type AnalyticsEventName, type ChapterId, type InteractionName } from "@/types/analytics";
 import { validAnonymousId, validChapter, validEvent } from "@/lib/analytics-policy";
 
 export { CHAPTER_IDS, EVENT_NAMES };
 export type { AnalyticsEventName, ChapterId };
-
-export type EventInput = { eventKey: string; name: AnalyticsEventName; chapterId?: ChapterId; durationSeconds?: number; interactionName?: "moon_begin" | "letter_open"; maxChapter?: number; completed?: boolean };
-export type StartInput = { sessionId: string; visitorId: string; deviceCategory: "mobile" | "tablet" | "desktop"; browserCategory: string };
+export type EventInput = { eventKey: string; name: AnalyticsEventName; chapterId?: ChapterId; durationSeconds?: number; backgroundSeconds?: number; interactionName?: InteractionName; maxChapter?: number; completed?: boolean };
+export type StartInput = { sessionId: string; visitorId: string; deviceCategory: "mobile" | "tablet" | "desktop"; browserCategory: string; screenCategory: "compact" | "standard" | "wide"; timezone: string };
+export type DashboardFilter = { from?: string; to?: string; device?: string; visitor?: string };
 
 export function analyticsEnabled() { return Boolean(process.env.DATABASE_URL); }
 function sql() { const url = process.env.DATABASE_URL; if (!url) throw new Error("Analytics database is not configured."); return neon(url); }
 export const isChapterId = validChapter;
 export const isEventName = validEvent;
 export const isSafeId = validAnonymousId;
+export function isInteractionName(value: unknown): value is InteractionName { return typeof value === "string" && (INTERACTION_NAMES as readonly string[]).includes(value); }
 export function clampDuration(value: unknown) { return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(Math.round(value), 120)) : 0; }
 export function retentionDays() { const value = Number(process.env.ANALYTICS_RETENTION_DAYS ?? 30); return Number.isInteger(value) && value >= 1 && value <= 365 ? value : 30; }
 
-export async function expireOldSessions() {
-  if (!analyticsEnabled()) return;
-  const query = sql();
-  await query`UPDATE aurora_sessions SET ended_at = now(), incomplete = TRUE WHERE ended_at IS NULL AND started_at < now() - interval '8 hours'`;
-  const days = retentionDays();
-  await query`DELETE FROM aurora_sessions WHERE started_at < now() - (${days} * interval '1 day')`;
-  await query`DELETE FROM aurora_rate_limits WHERE window_started_at < now() - interval '2 hours'`;
-}
+export async function expireOldSessions() { if (!analyticsEnabled()) return; const query = sql(); await query`UPDATE aurora_sessions SET ended_at = now(), incomplete = TRUE, last_activity_at = COALESCE(last_activity_at, started_at) WHERE ended_at IS NULL AND started_at < now() - interval '8 hours'`; const days = retentionDays(); await query`DELETE FROM aurora_sessions WHERE started_at < now() - (${days} * interval '1 day')`; await query`DELETE FROM aurora_rate_limits WHERE window_started_at < now() - interval '2 hours'`; }
+export async function rateLimit(key: string) { const query = sql(); const rows = await query`INSERT INTO aurora_rate_limits (key, window_started_at, event_count) VALUES (${key}, now(), 1) ON CONFLICT (key) DO UPDATE SET event_count = CASE WHEN aurora_rate_limits.window_started_at < now() - interval '1 hour' THEN 1 ELSE aurora_rate_limits.event_count + 1 END, window_started_at = CASE WHEN aurora_rate_limits.window_started_at < now() - interval '1 hour' THEN now() ELSE aurora_rate_limits.window_started_at END RETURNING event_count`; return Number(rows[0]?.event_count ?? 0) <= 180; }
+export async function startSession(input: StartInput) { const query = sql(); await expireOldSessions(); await query`INSERT INTO aurora_sessions (id, visitor_id, device_category, browser_category, screen_category, timezone, last_activity_at) VALUES (${input.sessionId}, ${input.visitorId}, ${input.deviceCategory}, ${input.browserCategory}, ${input.screenCategory}, ${input.timezone}, now()) ON CONFLICT (id) DO NOTHING`; const existing = await query`SELECT EXISTS(SELECT 1 FROM aurora_sessions WHERE visitor_id = ${input.visitorId} AND id <> ${input.sessionId}) AS returning`; return Boolean(existing[0]?.returning); }
+export async function recordEvent(sessionId: string, event: EventInput) { const query = sql(); const foreground = clampDuration(event.durationSeconds); const background = clampDuration(event.backgroundSeconds); const chapter = event.chapterId ?? null; const interaction = event.interactionName ?? null; const inserted = await query`INSERT INTO aurora_events (session_id, event_key, event_name, chapter_id, duration_seconds, background_seconds, interaction_name) VALUES (${sessionId}, ${event.eventKey}, ${event.name}, ${chapter}, ${foreground || null}, ${background || null}, ${interaction}) ON CONFLICT (event_key) DO NOTHING RETURNING id`; if (!inserted.length) return; const maxChapter = typeof event.maxChapter === "number" ? Math.max(0, Math.min(event.maxChapter, CHAPTER_IDS.length - 1)) : 0; await query`UPDATE aurora_sessions SET active_seconds = active_seconds + ${foreground}, foreground_seconds = foreground_seconds + ${foreground}, background_seconds = background_seconds + ${background}, max_chapter = GREATEST(max_chapter, ${maxChapter}), completed = completed OR ${Boolean(event.completed)}, last_activity_at = now(), ended_at = CASE WHEN ${event.name === "session_end"} THEN now() ELSE ended_at END, incomplete = CASE WHEN ${event.name === "session_end"} THEN FALSE ELSE incomplete END WHERE id = ${sessionId}`; }
 
-export async function rateLimit(key: string) {
-  const query = sql();
-  const rows = await query`
-    INSERT INTO aurora_rate_limits (key, window_started_at, event_count) VALUES (${key}, now(), 1)
-    ON CONFLICT (key) DO UPDATE SET
-      event_count = CASE WHEN aurora_rate_limits.window_started_at < now() - interval '1 hour' THEN 1 ELSE aurora_rate_limits.event_count + 1 END,
-      window_started_at = CASE WHEN aurora_rate_limits.window_started_at < now() - interval '1 hour' THEN now() ELSE aurora_rate_limits.window_started_at END
-    RETURNING event_count, window_started_at`;
-  return Number(rows[0]?.event_count ?? 0) <= 180;
-}
-
-export async function startSession(input: StartInput) {
-  const query = sql();
-  await expireOldSessions();
-  await query`INSERT INTO aurora_sessions (id, visitor_id, device_category, browser_category) VALUES (${input.sessionId}, ${input.visitorId}, ${input.deviceCategory}, ${input.browserCategory}) ON CONFLICT (id) DO NOTHING`;
-  const existing = await query`SELECT EXISTS(SELECT 1 FROM aurora_sessions WHERE visitor_id = ${input.visitorId} AND id <> ${input.sessionId}) AS returning`;
-  return Boolean(existing[0]?.returning);
-}
-
-export async function recordEvent(sessionId: string, event: EventInput) {
-  const query = sql();
-  const duration = clampDuration(event.durationSeconds);
-  const chapter = event.chapterId ?? null;
-  const interaction = event.interactionName ?? null;
-  const inserted = await query`INSERT INTO aurora_events (session_id, event_key, event_name, chapter_id, duration_seconds, interaction_name) VALUES (${sessionId}, ${event.eventKey}, ${event.name}, ${chapter}, ${duration || null}, ${interaction}) ON CONFLICT (event_key) DO NOTHING RETURNING id`;
-  if (!inserted.length) return;
-  const maxChapter = typeof event.maxChapter === "number" ? Math.max(0, Math.min(event.maxChapter, CHAPTER_IDS.length - 1)) : 0;
-  await query`UPDATE aurora_sessions SET active_seconds = active_seconds + ${duration}, max_chapter = GREATEST(max_chapter, ${maxChapter}), completed = completed OR ${Boolean(event.completed)}, ended_at = CASE WHEN ${event.name === "session_end"} THEN now() ELSE ended_at END WHERE id = ${sessionId}`;
-}
-
-export type DashboardData = { totals: { sessions: number; returning: number; newSessions: number; averageActiveSeconds: number; completed: number }; devices: Array<{ device_category: string; count: number }>; chapters: Array<{ chapter_id: string; visits: number; seconds: number }>; interactions: Array<{ interaction_name: string; count: number }>; sessions: Array<{ id: string; visitor_id: string; started_at: string; ended_at: string | null; active_seconds: number; max_chapter: number; completed: boolean; device_category: string; browser_category: string; incomplete: boolean }> };
-export async function dashboardData(from?: string, to?: string): Promise<DashboardData> {
-  const query = sql(); await expireOldSessions();
-  const validDate = (value: string | undefined, suffix: string) => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}${suffix}`) : undefined;
-  const candidateStart = validDate(from, "T00:00:00.000Z"); const candidateEnd = validDate(to, "T23:59:59.999Z");
-  const start = candidateStart && !Number.isNaN(candidateStart.valueOf()) ? candidateStart : new Date(Date.now() - 30 * 86400000);
-  const end = candidateEnd && !Number.isNaN(candidateEnd.valueOf()) && candidateEnd >= start ? candidateEnd : new Date();
-  const [totals, devices, chapters, interactions, sessions] = await query.transaction([
-    query`SELECT count(*)::int AS sessions, count(DISTINCT visitor_id) FILTER (WHERE (SELECT count(*) FROM aurora_sessions s2 WHERE s2.visitor_id = aurora_sessions.visitor_id) > 1)::int AS returning, count(*) FILTER (WHERE (SELECT count(*) FROM aurora_sessions s2 WHERE s2.visitor_id = aurora_sessions.visitor_id) = 1)::int AS new_sessions, COALESCE(round(avg(active_seconds)), 0)::int AS average_active_seconds, count(*) FILTER (WHERE completed)::int AS completed FROM aurora_sessions WHERE started_at BETWEEN ${start} AND ${end}`,
-    query`SELECT device_category, count(*)::int AS count FROM aurora_sessions WHERE started_at BETWEEN ${start} AND ${end} GROUP BY device_category ORDER BY count DESC`,
-    query`SELECT chapter_id, count(*) FILTER (WHERE event_name = 'chapter_enter')::int AS visits, COALESCE(sum(duration_seconds) FILTER (WHERE event_name IN ('chapter_duration', 'heartbeat')), 0)::int AS seconds FROM aurora_events WHERE created_at BETWEEN ${start} AND ${end} AND chapter_id IS NOT NULL GROUP BY chapter_id ORDER BY chapter_id`,
-    query`SELECT interaction_name, count(*)::int AS count FROM aurora_events WHERE created_at BETWEEN ${start} AND ${end} AND interaction_name IS NOT NULL GROUP BY interaction_name ORDER BY count DESC`,
-    query`SELECT id, visitor_id, started_at::text, ended_at::text, active_seconds, max_chapter, completed, device_category, browser_category, incomplete FROM aurora_sessions WHERE started_at BETWEEN ${start} AND ${end} ORDER BY started_at DESC LIMIT 200`
-  ]);
-  const total = totals[0] as Record<string, unknown> | undefined;
-  return {
-    totals: { sessions: Number(total?.sessions ?? 0), returning: Number(total?.returning ?? 0), newSessions: Number(total?.new_sessions ?? 0), averageActiveSeconds: Number(total?.average_active_seconds ?? 0), completed: Number(total?.completed ?? 0) },
-    devices: devices as DashboardData["devices"], chapters: chapters as DashboardData["chapters"], interactions: interactions as DashboardData["interactions"], sessions: sessions as DashboardData["sessions"]
-  };
-}
-
+export type SessionRow = { id: string; visitor_id: string; visitor_label: number; visitor_sessions: number; started_at: string; last_activity_at: string | null; ended_at: string | null; active_seconds: number; foreground_seconds: number; background_seconds: number; max_chapter: number; completed: boolean; device_category: string; browser_category: string; screen_category: string; timezone: string; incomplete: boolean };
+export type DashboardData = { totals: { sessions: number; uniqueVisitors: number; returning: number; newSessions: number; active: number; averageActiveSeconds: number; completed: number; averageProgress: number }; devices: Array<{ device_category: string; count: number }>; chapters: Array<{ chapter_id: string; visits: number; exits: number; nexts: number; previous: number; revisits: number; seconds: number }>; interactions: Array<{ interaction_name: string; count: number }>; sessions: SessionRow[]; live: Array<{ event_name: string; chapter_id: string | null; interaction_name: string | null; created_at: string; visitor_id: string; visitor_label: number }> };
+function dates(filter: DashboardFilter) { const valid = (value: string | undefined, end = false) => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}${end ? "T23:59:59.999Z" : "T00:00:00.000Z"}`) : undefined; const start = valid(filter.from) ?? new Date(Date.now() - 30 * 86400000); const candidateEnd = valid(filter.to, true); return { start, end: candidateEnd && candidateEnd >= start ? candidateEnd : new Date(), device: ["mobile", "tablet", "desktop"].includes(filter.device ?? "") ? filter.device! : null, visitor: ["new", "returning"].includes(filter.visitor ?? "") ? filter.visitor! : null }; }
+export async function dashboardData(filter: DashboardFilter = {}): Promise<DashboardData> { const query = sql(); await expireOldSessions(); const { start, end, device, visitor } = dates(filter); const [totals, devices, chapters, interactions, sessions, live] = await query.transaction([
+  query`WITH all_visitors AS (SELECT visitor_id, count(*)::int AS session_total FROM aurora_sessions GROUP BY visitor_id), selected AS (SELECT s.*, v.session_total FROM aurora_sessions s JOIN all_visitors v USING(visitor_id) WHERE s.started_at BETWEEN ${start} AND ${end} AND (${device}::text IS NULL OR s.device_category = ${device}) AND (${visitor}::text IS NULL OR (${visitor} = 'new' AND v.session_total = 1) OR (${visitor} = 'returning' AND v.session_total > 1))) SELECT count(*)::int AS sessions, count(DISTINCT visitor_id)::int AS unique_visitors, count(DISTINCT visitor_id) FILTER (WHERE session_total > 1)::int AS returning, count(*) FILTER (WHERE session_total = 1)::int AS new_sessions, count(*) FILTER (WHERE ended_at IS NULL AND last_activity_at > now() - interval '90 seconds')::int AS active, COALESCE(round(avg(active_seconds)),0)::int AS average_active_seconds, count(*) FILTER (WHERE completed)::int AS completed, COALESCE(round(avg(((max_chapter + 1)::numeric / ${CHAPTER_IDS.length}) * 100)),0)::int AS average_progress FROM selected`,
+  query`SELECT device_category, count(*)::int AS count FROM aurora_sessions WHERE started_at BETWEEN ${start} AND ${end} AND (${device}::text IS NULL OR device_category = ${device}) GROUP BY device_category ORDER BY count DESC`,
+  query`SELECT e.chapter_id, count(*) FILTER (WHERE e.event_name = 'chapter_enter')::int AS visits, count(*) FILTER (WHERE e.event_name = 'chapter_exit')::int AS exits, count(*) FILTER (WHERE e.event_name = 'navigate_next')::int AS nexts, count(*) FILTER (WHERE e.event_name = 'navigate_previous')::int AS previous, GREATEST(count(*) FILTER (WHERE e.event_name = 'chapter_enter') - count(DISTINCT e.session_id) FILTER (WHERE e.event_name = 'chapter_enter'), 0)::int AS revisits, COALESCE(sum(e.duration_seconds) FILTER (WHERE e.event_name IN ('chapter_duration','heartbeat','chapter_exit')),0)::int AS seconds FROM aurora_events e JOIN aurora_sessions s ON s.id = e.session_id WHERE e.created_at BETWEEN ${start} AND ${end} AND e.chapter_id IS NOT NULL AND (${device}::text IS NULL OR s.device_category = ${device}) GROUP BY e.chapter_id ORDER BY e.chapter_id`,
+  query`SELECT interaction_name, count(*)::int AS count FROM aurora_events WHERE created_at BETWEEN ${start} AND ${end} AND interaction_name IS NOT NULL GROUP BY interaction_name ORDER BY count DESC`,
+  query`WITH visitors AS (SELECT visitor_id, min(started_at) AS first_seen, count(*)::int AS visitor_sessions FROM aurora_sessions GROUP BY visitor_id), ordered AS (SELECT visitor_id, dense_rank() OVER (ORDER BY first_seen)::int AS visitor_label, visitor_sessions FROM visitors) SELECT s.id, s.visitor_id, o.visitor_label, o.visitor_sessions, s.started_at::text, s.last_activity_at::text, s.ended_at::text, s.active_seconds, s.foreground_seconds, s.background_seconds, s.max_chapter, s.completed, s.device_category, s.browser_category, s.screen_category, s.timezone, s.incomplete FROM aurora_sessions s JOIN ordered o USING(visitor_id) WHERE s.started_at BETWEEN ${start} AND ${end} AND (${device}::text IS NULL OR s.device_category = ${device}) ORDER BY s.started_at DESC LIMIT 200`,
+  query`WITH visitors AS (SELECT visitor_id, min(started_at) AS first_seen FROM aurora_sessions GROUP BY visitor_id), ordered AS (SELECT visitor_id, dense_rank() OVER (ORDER BY first_seen)::int AS visitor_label FROM visitors) SELECT e.event_name, e.chapter_id, e.interaction_name, e.created_at::text, s.visitor_id, o.visitor_label FROM aurora_events e JOIN aurora_sessions s ON s.id = e.session_id JOIN ordered o ON o.visitor_id = s.visitor_id WHERE e.created_at > now() - interval '24 hours' ORDER BY e.created_at DESC LIMIT 30`
+]); const total = totals[0] as Record<string, unknown> | undefined; return { totals: { sessions: Number(total?.sessions ?? 0), uniqueVisitors: Number(total?.unique_visitors ?? 0), returning: Number(total?.returning ?? 0), newSessions: Number(total?.new_sessions ?? 0), active: Number(total?.active ?? 0), averageActiveSeconds: Number(total?.average_active_seconds ?? 0), completed: Number(total?.completed ?? 0), averageProgress: Number(total?.average_progress ?? 0) }, devices: devices as DashboardData["devices"], chapters: chapters as DashboardData["chapters"], interactions: interactions as DashboardData["interactions"], sessions: sessions as SessionRow[], live: live as DashboardData["live"] }; }
+export async function visitorData(visitorId: string) { const query = sql(); const sessions = await query`SELECT id, started_at::text, last_activity_at::text, ended_at::text, active_seconds, foreground_seconds, background_seconds, max_chapter, completed, device_category, browser_category, screen_category, timezone, incomplete FROM aurora_sessions WHERE visitor_id = ${visitorId} ORDER BY started_at ASC`; const events = await query`SELECT event_name, chapter_id, interaction_name, created_at::text FROM aurora_events e JOIN aurora_sessions s ON s.id=e.session_id WHERE s.visitor_id=${visitorId} ORDER BY created_at ASC`; return { sessions, events }; }
 export async function deleteAnalytics() { const query = sql(); await query`DELETE FROM aurora_sessions`; }
+export async function deleteSession(id: string) { const query = sql(); await query`DELETE FROM aurora_sessions WHERE id = ${id}`; }
+export async function deleteVisitor(id: string) { const query = sql(); await query`DELETE FROM aurora_sessions WHERE visitor_id = ${id}`; }
+export async function exportRows(filter: DashboardFilter = {}) { return (await dashboardData(filter)).sessions; }

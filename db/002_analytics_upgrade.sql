@@ -1,5 +1,6 @@
 -- Safe, additive upgrade for projects that ran the original schema.sql already.
 ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'Unknown';
+ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS screen_category TEXT NOT NULL DEFAULT 'standard';
 ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS foreground_seconds INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS background_seconds INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE aurora_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;
